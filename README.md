@@ -13,6 +13,15 @@ Native ARM64 Windows 11 WBDI Fingerprint Driver (`WinShengFpc.sys`) and Windows 
   - Persists the encrypted multi-finger template database atomically to `C:\Windows\System32\drivers\winsheng_fpc.db` (with `.bak` fallback) and writes capped (64 KiB) diagnostic logs to `C:\Windows\System32\drivers\winsheng_fpc.log`.
 - **`WinShengFpcEngine.dll`**: WBF Engine Adapter (`C:\Windows\System32\WinBioPlugins\WinShengFpcEngine.dll`, built with `FORCE_INTEGRITY`) bridging `WbioSrvc` to vendor `IOCTL_BFP_*` commands.
 
+## Wake-on-Touch (Modern Standby)
+
+Since v1.0.50.0 the driver supports waking the display with a finger touch while the screen is off (Modern Standby S0ix):
+
+- A dedicated low-power monitor thread polls the FPC1553 IRQ GPIO (10 Hz, 20 ms debounce, 3 s cooldown) **only** while all displays are off; it issues no QTEE SMCs and does no file I/O in the polling loop, and sleeps infinitely whenever the display is on or the device is in D3/system sleep.
+- On a confirmed touch it notifies `ShengKeys.sys` ([`SharkyWoA/QcomPower`](https://github.com/SharkyWoA/QcomPower) v2.2.4.0+) through the shared kernel callback object `\Callback\ShengFpcWake` (contract: `src/WinShengFpcWakeIpc.h`, kept byte-identical in both repos). ShengKeys emits the same HID **System Wake Up** report used for Hall lid-open, which turns the display on through the Windows input stack.
+- The `GUID_CONSOLE_DISPLAY_STATE` DISP_ON callback then clears the S0ix park, and the parked capture IRP resumes through the normal resume-recovery path so the same touch continues into a Windows Hello unlock.
+- Both drivers must be updated together for wake-on-touch; each driver alone keeps its previous behavior (FPC parks in S0ix; Keys ignores an absent notifier).
+
 ## Firmware Requirement
 
 `fpcsheng.elf` (or `fpcsheng.mbn`) is proprietary Xiaomi/FPC/Qualcomm firmware and is **not** distributed in this repository. Copy it from your device's vendor firmware partition to:

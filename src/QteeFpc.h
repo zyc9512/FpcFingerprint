@@ -22,6 +22,9 @@ void    qtee_fpc_set_s0ix(BOOLEAN in_s0ix);
 void    qtee_fpc_wake_waiters(void);
 void    qtee_fpc_shutdown(void);
 
+/* Shared wake-on-touch IPC contract (also included by QcomPower/ShengKeys.c). */
+#include "WinShengFpcWakeIpc.h"
+
 /* Sensor operations */
 int32_t qtee_fpc_sensor_init(volatile uint8_t *tlmm_va);
 int32_t qtee_fpc_sensor_deep_sleep(void);

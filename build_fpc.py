@@ -51,7 +51,7 @@ def verify_pe_arm64(path: Path, expect_subsystem: int) -> None:
     print(f"[OK] Verified ARM64 PE32+: {path.name} ({len(data):,} bytes, subsystem={subsystem})")
 
 
-DRIVER_VERSION = "1.0.49.1"
+DRIVER_VERSION = "1.0.50.0"
 
 
 def main() -> int:
@@ -89,6 +89,9 @@ def main() -> int:
         "PoRegisterPowerSettingCallback", "PoUnregisterPowerSettingCallback",
         "RtlInitUnicodeString", "RtlFreeUnicodeString",
         "ExAllocatePool2", "ExFreePoolWithTag",
+        "PsCreateSystemThread", "PsTerminateSystemThread",
+        "ObReferenceObjectByHandle", "ObfDereferenceObject",
+        "ExCreateCallback", "ExNotifyCallback",
     ]
     nt_lib = make_import_lib(zig, obj_dir, "ntoskrnl.exe", nt_syms)
 

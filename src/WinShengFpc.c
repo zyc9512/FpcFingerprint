@@ -55,6 +55,11 @@ typedef struct _FPC_DEV_EXT {
     volatile LONG     disp_off;
     PVOID             lpe_reg;
     PVOID             disp_reg;
+    /* Wake-on-touch: low-power S0ix monitor thread + ShengKeys wake bridge */
+    PVOID             wake_thread;
+    KEVENT            wake_stop_ev;
+    volatile LONG     wake_stopping;
+    PCALLBACK_OBJECT  wake_cb_obj;
     uint32_t          nonce_seq;
     BFP_CAPTURE_TOKEN last_token;
     BOOLEAN           has_capture;
@@ -89,6 +94,8 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
             __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
             qtee_fpc_set_s0ix(TRUE);
             qtee_fpc_set_display_off(TRUE);
+            /* Wake the low-power monitor so it starts watching for a finger touch. */
+            KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
         }
     } else {
         if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0 ||
@@ -97,6 +104,7 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
             qtee_fpc_set_s0ix(FALSE);
             qtee_fpc_set_display_off(FALSE);
             qtee_fpc_notify_resume();
+            KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
         }
     }
     return STATUS_SUCCESS;
@@ -109,6 +117,82 @@ static void copy_ascii_to_utf16(uint16_t *dst, size_t max_chars, const char *src
         ++i;
     }
     dst[i] = 0;
+}
+
+/* ---- Wake-on-touch (Modern Standby S0ix) ----
+ * While all displays are off, the capture path parks completely (no QTEE SMCs).
+ * This dedicated low-power thread keeps watching the FPC1553 IRQ GPIO level so a
+ * finger touch can wake the display: it notifies ShengKeys.sys (QcomPower) via
+ * \Callback\ShengFpcWake, which emits the same HID "System Wake Up" report used
+ * for Hall lid-open. The DISP_ON power callback then clears in_s0ix and the
+ * parked capture IRP resumes through the normal resume-recovery path, so the
+ * same touch continues into a Windows Hello unlock.
+ *
+ * Power safety: pure TLMM GPIO level reads at 10 Hz (2 samples 20 ms apart to
+ * debounce), no QTEE SMCs, no file I/O in the polling loop; zero work (infinite
+ * wait) whenever the display is on or the device is in D3/system sleep. The
+ * FPC1553 keeps its capacitive finger-detect IRQ armed in deep sleep (the same
+ * mechanism Android uses for screen-off fingerprint wake). */
+#define FPC_WAKE_POLL_MS      100U  /* 10 Hz idle poll while display off */
+#define FPC_WAKE_DEBOUNCE_MS  20U   /* second confirming sample spacing */
+#define FPC_WAKE_COOLDOWN_MS  3000U /* min spacing between wake notifications */
+
+static VOID fpc_wake_monitor_thread(PVOID Context) {
+    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
+    int64_t last_wake_qpc = 0;
+    LARGE_INTEGER freq = { .QuadPart = 0 };
+    (void)KeQueryPerformanceCounter(&freq);
+    int64_t cooldown_ticks = (freq.QuadPart > 0)
+        ? (freq.QuadPart * (int64_t)FPC_WAKE_COOLDOWN_MS / 1000LL) : 0;
+
+    while (__atomic_load_n(&ext->wake_stopping, __ATOMIC_ACQUIRE) == 0) {
+        BOOLEAN monitoring =
+            ext->started &&
+            __atomic_load_n(&ext->removing, __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0 &&
+            __atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_load_n(&ext->in_sleep, __ATOMIC_ACQUIRE) == 0 &&
+            ext->tlmm_va != NULL;
+
+        if (!monitoring) {
+            /* Display on / D3 / system sleep: sleep until a power transition signals us.
+             * Reset the cooldown so the first touch after the next screen-off wakes
+             * immediately (ShengKeys still applies its own 2s HID-side throttle). */
+            last_wake_qpc = 0;
+            (void)KeWaitForSingleObject(&ext->wake_stop_ev, Executive, KernelMode, FALSE, NULL);
+            continue;
+        }
+
+        LARGE_INTEGER poll_to;
+        poll_to.QuadPart = -(int64_t)FPC_WAKE_POLL_MS * 10000LL;
+        (void)KeWaitForSingleObject(&ext->wake_stop_ev, Executive, KernelMode, FALSE, &poll_to);
+        if (__atomic_load_n(&ext->wake_stopping, __ATOMIC_ACQUIRE) != 0) break;
+        if (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) == 0) continue;
+        if (!ext->tlmm_va) continue;
+
+        if (!sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ)) continue;
+        ws_sleep_ms(FPC_WAKE_DEBOUNCE_MS);
+        if (__atomic_load_n(&ext->wake_stopping, __ATOMIC_ACQUIRE) != 0) break;
+        if (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) == 0) continue;
+        if (!sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ)) continue;
+
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        if (last_wake_qpc != 0 && cooldown_ticks > 0 &&
+            (now.QuadPart - last_wake_qpc) < cooldown_ticks) {
+            continue; /* finger still resting after a recent wake: do not re-notify */
+        }
+        last_wake_qpc = now.QuadPart;
+
+        if (ext->wake_cb_obj) {
+            ExNotifyCallback(ext->wake_cb_obj,
+                             (PVOID)(ULONG_PTR)WINSHENG_FPC_WAKE_ARG_TOUCH, NULL);
+        }
+        qtee_fpc_log("WinShengFpc: wake-on-touch: finger during S0ix -> ShengFpcWake notify\r\n");
+        /* Nudge any parked capture waiters; they re-check in_s0ix and stay parked
+         * until DISP_ON arrives from the ShengKeys HID wake report. */
+        qtee_fpc_wake_waiters();
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static NTSTATUS complete_irp(PIRP irp, NTSTATUS status, ULONG_PTR info) {
@@ -510,13 +594,29 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             ext->started = TRUE;
             qtee_fpc_log("WinShengFpc: IRP_MN_START_DEVICE OK (GUID_DEVINTERFACE_BIOMETRIC_READER enabled)\r\n");
             (void)qtee_fpc_ensure_ready(ext->tlmm_va);
+            /* Start the wake-on-touch monitor once (survives STOP/START cycles). */
+            if (!ext->wake_thread) {
+                HANDLE th = NULL;
+                __atomic_store_n(&ext->wake_stopping, 0, __ATOMIC_SEQ_CST);
+                if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL,
+                                                    fpc_wake_monitor_thread, ext)) && th) {
+                    (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode,
+                                                    &ext->wake_thread, NULL);
+                    ZwClose(th);
+                    qtee_fpc_log("WinShengFpc: wake-on-touch monitor thread started\r\n");
+                } else {
+                    qtee_fpc_log("WinShengFpc: wake-on-touch monitor thread FAILED (wake disabled)\r\n");
+                }
+            }
         }
         return complete_irp(irp, st, irp->IoStatus.Information);
     }
 
     if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL) {
+        ext->started = FALSE;
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
         qtee_fpc_wake_waiters();
+        KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
         }
@@ -525,9 +625,22 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
     }
 
     if (minor == IRP_MN_REMOVE_DEVICE) {
+        ext->started = FALSE;
         __atomic_store_n(&ext->removing, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
         qtee_fpc_wake_waiters();
+        /* Stop the wake monitor BEFORE unmapping TLMM so it never reads freed MMIO. */
+        __atomic_store_n(&ext->wake_stopping, 1, __ATOMIC_SEQ_CST);
+        KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
+        if (ext->wake_thread) {
+            (void)KeWaitForSingleObject(ext->wake_thread, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(ext->wake_thread);
+            ext->wake_thread = NULL;
+        }
+        if (ext->wake_cb_obj) {
+            ObDereferenceObject(ext->wake_cb_obj);
+            ext->wake_cb_obj = NULL;
+        }
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
         }
@@ -580,6 +693,7 @@ static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
                 qtee_fpc_notify_resume();
             }
         }
+        KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
     }
     PoStartNextPowerIrp(irp);
     IoSkipCurrentIrpStackLocation(irp);
@@ -604,6 +718,19 @@ static NTSTATUS add_device(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     if (NT_SUCCESS(IoRegisterDeviceInterface(pdo, &kGuidDevInterfaceBiometricReader, NULL, &ext->iface_name))) {
         ext->iface_registered = TRUE;
     }
+    KeInitializeEvent(&ext->wake_stop_ev, SynchronizationEvent, FALSE);
+    {
+        /* Open (or create) the shared wake callback object; ShengKeys.sys listens
+         * on the same name, so start order between the two drivers is irrelevant. */
+        UNICODE_STRING u;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&u, WINSHENG_FPC_WAKE_CB_NAME);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&ext->wake_cb_obj, &oa, TRUE, TRUE))) {
+            ext->wake_cb_obj = NULL;
+            qtee_fpc_log("WinShengFpc: ShengFpcWake callback create FAILED (wake bridge off)\r\n");
+        }
+    }
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
@@ -616,7 +743,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    qtee_fpc_log("=== WinShengFpc v1.0.49.1 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
+    qtee_fpc_log("=== WinShengFpc v1.0.50.0 DriverEntry (SM8550 FPC1553 WBDI + wake-on-touch) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;
