@@ -608,6 +608,8 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
                     qtee_fpc_log("WinShengFpc: wake-on-touch monitor thread FAILED (wake disabled)\r\n");
                 }
             }
+            /* Re-arm the monitor after STOP/START while the display is already off. */
+            KeSetEvent(&ext->wake_stop_ev, IO_NO_INCREMENT, FALSE);
         }
         return complete_irp(irp, st, irp->IoStatus.Information);
     }
