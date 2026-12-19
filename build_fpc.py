@@ -51,7 +51,88 @@ def verify_pe_arm64(path: Path, expect_subsystem: int) -> None:
     print(f"[OK] Verified ARM64 PE32+: {path.name} ({len(data):,} bytes, subsystem={subsystem})")
 
 
-DRIVER_VERSION = "1.0.50.0"
+DRIVER_VERSION = "1.0.50.1"
+
+
+def verify_engine_freestanding(path: Path) -> None:
+    """Gate the WBF engine adapter on the properties WbioSrvc requires.
+
+    A CRT-linked engine (TLS directory / CRT imports / non-zero entry) makes
+    WbioSrvc fail with 0x800700C1 and log biometric events 1100/1109.
+    """
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    opt = pe + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    entry = struct.unpack_from("<I", data, opt + 16)[0]
+    chars = struct.unpack_from("<H", data, opt + 70)[0]
+    os_ver = struct.unpack_from("<HH", data, opt + 40)
+    sub_ver = struct.unpack_from("<HH", data, opt + 48)
+    ndirs = struct.unpack_from("<I", data, opt + 108)[0]
+    dd = opt + (112 if magic == 0x20B else 96)
+    dirs = [struct.unpack_from("<II", data, dd + 8 * i) for i in range(min(ndirs, 16))]
+    while len(dirs) < 16:
+        dirs.append((0, 0))
+
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    secs = []
+    for i in range(nsec):
+        o = opt + optsz + 40 * i
+        secs.append((struct.unpack_from("<I", data, o + 12)[0],
+                     struct.unpack_from("<I", data, o + 8)[0],
+                     struct.unpack_from("<I", data, o + 20)[0],
+                     struct.unpack_from("<I", data, o + 16)[0]))
+
+    def r2o(rva):
+        for va, vs, raw, rs in secs:
+            if va <= rva < va + max(vs, rs):
+                return raw + (rva - va)
+        return None
+
+    imports = []
+    if dirs[1][0]:
+        o = r2o(dirs[1][0])
+        while o:
+            ent = data[o:o + 20]
+            if len(ent) < 20 or ent == b"\0" * 20:
+                break
+            namer = struct.unpack_from("<I", ent, 12)[0]
+            if not namer:
+                break
+            no = r2o(namer)
+            if no is None:
+                break
+            imports.append(data[no:data.index(b"\0", no)].decode(errors="replace").lower())
+            o += 20
+
+    exports = []
+    if dirs[0][0]:
+        o = r2o(dirs[0][0])
+        if o:
+            nnames = struct.unpack_from("<I", data, o + 24)[0]
+            no = r2o(struct.unpack_from("<I", data, o + 32)[0])
+            for i in range(nnames):
+                s = r2o(struct.unpack_from("<I", data, no + 4 * i)[0])
+                exports.append(data[s:data.index(b"\0", s)].decode(errors="replace"))
+
+    problems = []
+    if entry != 0:
+        problems.append(f"AddressOfEntryPoint=0x{entry:X} (must be 0; use /NOENTRY)")
+    if dirs[9] != (0, 0):
+        problems.append(f"TLS directory present {dirs[9]} (CRT linked)")
+    if not chars & 0x0080:
+        problems.append("FORCE_INTEGRITY (0x0080) missing")
+    if os_ver != (6, 0) or sub_ver != (6, 0):
+        problems.append(f"OS/Subsystem version {os_ver}/{sub_ver} (must be 6.0/6.0)")
+    extra = [i for i in imports if i != "kernel32.dll"]
+    if extra:
+        problems.append(f"non-kernel32 imports (CRT?): {extra}")
+    if "WbioQueryEngineInterface" not in exports:
+        problems.append(f"WbioQueryEngineInterface not exported (got {exports})")
+    if problems:
+        raise RuntimeError(f"{path.name} is not a loadable freestanding WBF engine:\n  - "
+                           + "\n  - ".join(problems))
 
 
 def main() -> int:
@@ -125,29 +206,41 @@ def main() -> int:
     ])
     verify_pe_arm64(sys_out, expect_subsystem=1)
 
-    # 3. Compile WinShengFpcEngine.dll (ARM64 WBF Engine Adapter DLL with full CRT, kernel32, and FORCE_INTEGRITY)
+    # 3. Compile WinShengFpcEngine.dll as a FREESTANDING (no-CRT) ARM64 WBF Engine Adapter.
+    #    WbioSrvc rejects a CRT-linked DLL with 0x800700C1 (ERROR_BAD_EXE_FORMAT): a
+    #    `zig cc -shared` build pulls in the MinGW/UCRT startup, a TLS directory and
+    #    api-ms-win-crt-* imports. Match scripts/build_all_drivers.py:user_pe(engine=True):
+    #    /nodefaultlib /noentry + subsystem 6.00, importing only the 5 kernel32 functions.
     eng_src = fpc_dir / "src" / "WinShengFpcEngine.c"
     dll_out = pkg_dir / "WinShengFpcEngine.dll"
-    print(f"[CC+LD] {eng_src.name} -> {dll_out.name} (ARM64 shared DLL + UCRT/kernel32 + FORCE_INTEGRITY)...")
+    eng_obj = obj_dir / "WinShengFpcEngine.obj"
+    print(f"[CC] {eng_src.name} -> {eng_obj.name} (freestanding, no CRT)...")
     subprocess.check_call([
         str(zig), "cc",
         "-target", "aarch64-windows-gnu",
-        "-shared", "-O2", "-Wall", "-Wextra",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
+        "-O2", "-Wall", "-Wextra",
         f"-I{kit_inc}",
         f"-I{fpc_dir / 'src'}",
-        str(eng_src),
-        "-lkernel32",
-        "-o", str(dll_out),
+        "-c", str(eng_src), "-o", str(eng_obj),
+    ])
+    k32_lib = make_import_lib(zig, obj_dir, "kernel32.dll", [
+        "DeviceIoControl", "GetLastError", "GetProcessHeap", "HeapAlloc", "HeapFree",
+    ])
+    print(f"[LD] Linking {dll_out.name} freestanding (/nodefaultlib /noentry, subsystem 6.00)...")
+    subprocess.check_call([
+        str(zig), "lld-link",
+        "/NOLOGO", "/NODEFAULTLIB", "/DLL",
+        "/SUBSYSTEM:WINDOWS,6.00", "/OSVERSION:6.0", "/NOENTRY",
+        "/DYNAMICBASE", "/HIGHENTROPYVA", "/FIXED:NO", "/NXCOMPAT",
+        "/INTEGRITYCHECK", "/INCREMENTAL:NO", "/TIMESTAMP:0",
+        f"/OUT:{dll_out}",
+        str(eng_obj),
+        str(k32_lib),
     ])
     verify_pe_arm64(dll_out, expect_subsystem=2)
-    # Set IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (0x0080) in OptionalHeader.DllCharacteristics
-    # before Authenticode signing (Set-AuthenticodeSignature recomputes PE CheckSum & signs it).
-    dll_bytes = bytearray(dll_out.read_bytes())
-    dll_pe = struct.unpack_from("<I", dll_bytes, 0x3C)[0]
-    dll_chars = struct.unpack_from("<H", dll_bytes, dll_pe + 24 + 70)[0] | 0x0080
-    struct.pack_into("<H", dll_bytes, dll_pe + 24 + 70, dll_chars)
-    dll_out.write_bytes(bytes(dll_bytes))
-    print(f"[OK] Set WinShengFpcEngine.dll DllCharacteristics=0x{dll_chars:04X} (FORCE_INTEGRITY enabled!)")
+    verify_engine_freestanding(dll_out)
+    print(f"[OK] {dll_out.name}: freestanding engine verified (entry=0, no TLS, kernel32-only, FORCE_INTEGRITY)")
 
     # Clean linker-emitted .pdb/.lib from pkg_dir before catalog generation
     for extra in list(pkg_dir.glob("*.pdb")) + list(pkg_dir.glob("*.lib")):

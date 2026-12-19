@@ -745,7 +745,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    qtee_fpc_log("=== WinShengFpc v1.0.50.0 DriverEntry (SM8550 FPC1553 WBDI + wake-on-touch) ===\r\n");
+    qtee_fpc_log("=== WinShengFpc v1.0.50.1 DriverEntry (SM8550 FPC1553 WBDI + wake-on-touch) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;
